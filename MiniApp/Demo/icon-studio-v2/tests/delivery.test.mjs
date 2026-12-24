@@ -4,7 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
-import { bundleUiModules } from '../../scripts/package-bfminiapp.mjs';
+import { bundleUiModules, readLfText } from '../../scripts/package-bfminiapp.mjs';
 
 const read = relative => fs.readFileSync(new URL(relative, import.meta.url), 'utf8');
 const sourceRoot = fileURLToPath(new URL('../source', import.meta.url));
@@ -20,7 +20,7 @@ test('source/ui.js matches concatenated source/ui modules', () => {
     'ui/io.js',
     'ui/boot.js',
   ]);
-  assert.equal(fs.readFileSync(path.join(sourceRoot, 'ui.js'), 'utf8'), expected);
+  assert.equal(readLfText(path.join(sourceRoot, 'ui.js')), expected);
 });
 
 test('standalone V2.0.2 includes executable local assets without remote dependencies', () => {

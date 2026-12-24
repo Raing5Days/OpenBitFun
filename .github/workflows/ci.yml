@@ -659,6 +659,9 @@ jobs:
       - name: Test core boundary contracts
         run: pnpm run check:core-boundaries:test
 
+      - name: Test MiniApp demo packager
+        run: pnpm run test:miniapp-packager
+
       - name: Check core boundaries
         run: pnpm run check:core-boundaries
 

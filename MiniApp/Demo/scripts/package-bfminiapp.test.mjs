@@ -36,8 +36,15 @@ function readZipEntries(buffer) {
     cursor += 46 + nameLen + extraLen + commentLen;
 
     assert.equal(buffer.readUInt32LE(localOffset), 0x04034b50, `missing local header for ${name}`);
+    assert.equal(buffer.readUInt16LE(localOffset + 8), method, `${name} local/central method mismatch`);
+    assert.equal(buffer.readUInt16LE(localOffset + 10), modTime, `${name} local/central time mismatch`);
+    assert.equal(buffer.readUInt16LE(localOffset + 12), modDate, `${name} local/central date mismatch`);
+    assert.equal(buffer.readUInt32LE(localOffset + 14), expectedCrc, `${name} local/central CRC32 mismatch`);
+    assert.equal(buffer.readUInt32LE(localOffset + 18), compSize, `${name} local/central compSize mismatch`);
+    assert.equal(buffer.readUInt32LE(localOffset + 22), uncompSize, `${name} local/central uncompSize mismatch`);
     const localNameLen = buffer.readUInt16LE(localOffset + 26);
     const localExtraLen = buffer.readUInt16LE(localOffset + 28);
+    assert.equal(localNameLen, nameLen, `${name} local/central nameLen mismatch`);
     const dataStart = localOffset + 30 + localNameLen + localExtraLen;
     const compressed = buffer.subarray(dataStart, dataStart + compSize);
     assert.equal(method, 8, `${name} should use DEFLATE`);
@@ -75,18 +82,22 @@ test('packageBfMiniApp filters meta fields and rejects stale ui.js bundles', () 
     const appRoot = path.join(tmp, 'demo');
     const sourceRoot = path.join(appRoot, 'source');
     fs.mkdirSync(path.join(sourceRoot, 'ui'), { recursive: true });
-    fs.writeFileSync(path.join(sourceRoot, 'ui/main.js'), 'export const ok = true;\n');
-    fs.writeFileSync(path.join(sourceRoot, 'index.html'), '<!doctype html>');
-    fs.writeFileSync(path.join(sourceRoot, 'style.css'), 'body{}');
+    fs.writeFileSync(path.join(sourceRoot, 'ui/main.js'), 'export const ok = true;\r\n');
+    fs.writeFileSync(path.join(sourceRoot, 'index.html'), '<!doctype html>\r\n');
+    fs.writeFileSync(path.join(sourceRoot, 'style.css'), 'body{}\r\n');
     fs.writeFileSync(path.join(sourceRoot, 'worker.js'), '');
-    fs.writeFileSync(path.join(sourceRoot, 'esm_dependencies.json'), '{}');
+    fs.writeFileSync(path.join(sourceRoot, 'esm_dependencies.json'), '[]\r\n');
     fs.writeFileSync(
       path.join(appRoot, 'meta.json'),
       JSON.stringify({
         id: 'host-owned',
         created_at: 123,
+        chrome: { titlebar: { style: 'default' } },
         name: 'Demo',
         description: 'Sample',
+        icon: 'sparkles',
+        category: 'utilities',
+        version: 1,
         permissions: { node: { enabled: false } },
       }),
     );
@@ -99,7 +110,9 @@ test('packageBfMiniApp filters meta fields and rejects stale ui.js bundles', () 
     );
 
     const expectedBundle = bundleUiModules(sourceRoot, modules);
-    fs.writeFileSync(path.join(sourceRoot, 'ui.js'), expectedBundle);
+    assert.equal(expectedBundle.includes('\r'), false, 'bundled output must be normalized to LF');
+    // Simulate a legacy CRLF working tree: packageBfMiniApp must still succeed and emit LF bytes.
+    fs.writeFileSync(path.join(sourceRoot, 'ui.js'), expectedBundle.replace(/\n/g, '\r\n'));
     const out = packageBfMiniApp({ appRoot, repoRoot: tmp, modules, outputName: 'demo.bfminiapp' });
     assert.ok(fs.existsSync(out));
 
@@ -114,12 +127,32 @@ test('packageBfMiniApp filters meta fields and rejects stale ui.js bundles', () 
     ]);
     const meta = JSON.parse(entries.get('meta.json').content.toString('utf8'));
     assert.deepEqual(meta, {
+      chrome: { titlebar: { style: 'default' } },
       name: 'Demo',
       description: 'Sample',
+      icon: 'sparkles',
+      category: 'utilities',
+      version: 1,
       permissions: { node: { enabled: false } },
     });
     assert.equal(entries.get('source/ui.js').content.toString('utf8'), expectedBundle);
+    assert.equal(entries.get('source/esm_dependencies.json').content.toString('utf8'), '[]\n');
+    assert.equal(entries.get('source/index.html').content.toString('utf8'), '<!doctype html>\n');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('createDeterministicZip rejects unsafe or duplicate entry paths', () => {
+  for (const bad of ['', '/meta.json', 'source/', 'source\\ui.js', 'source/../meta.json']) {
+    assert.throws(() => createDeterministicZip([[bad, Buffer.from('x')]]), /Invalid ZIP entry path/);
+  }
+  assert.throws(
+    () =>
+      createDeterministicZip([
+        ['meta.json', Buffer.from('{}')],
+        ['Meta.json', Buffer.from('{}')],
+      ]),
+    /Duplicate ZIP entry path/,
+  );
 });

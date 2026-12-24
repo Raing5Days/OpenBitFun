@@ -6,7 +6,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 
+// Keep aligned with `MarketPackageMeta` in
+// `src/crates/contracts/product-domains/src/miniapp/market.rs`.
 const MARKET_META_FIELDS = [
+  'chrome',
   'name',
   'description',
   'icon',
@@ -54,15 +57,48 @@ export function crc32(buffer) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
+export function readLfText(filePath) {
+  return fs.readFileSync(filePath, 'utf8').replace(/\r\n?/g, '\n');
+}
+
 export function createDeterministicZip(entries) {
+  if (entries.length > 0xffff) {
+    throw new RangeError(`Too many ZIP entries: ${entries.length}`);
+  }
   const localParts = [];
   const centralParts = [];
+  const seenPaths = new Set();
   let offset = 0;
 
   for (const [name, rawContent] of entries) {
+    if (
+      !name ||
+      name.includes('\\') ||
+      name.startsWith('/') ||
+      name.endsWith('/') ||
+      name.split('/').includes('..')
+    ) {
+      throw new Error(`Invalid ZIP entry path: ${name}`);
+    }
+    const normalizedName = name.toLowerCase();
+    if (seenPaths.has(normalizedName)) {
+      throw new Error(`Duplicate ZIP entry path: ${name}`);
+    }
+    seenPaths.add(normalizedName);
+
     const nameBuf = Buffer.from(name, 'utf8');
+    if (nameBuf.length > 0xffff) {
+      throw new RangeError(`ZIP entry path too long: ${name}`);
+    }
     const content = Buffer.isBuffer(rawContent) ? rawContent : Buffer.from(rawContent);
     const compressed = zlib.deflateRawSync(content);
+    if (
+      content.length > 0xffffffff ||
+      compressed.length > 0xffffffff ||
+      offset > 0xffffffff
+    ) {
+      throw new RangeError(`ZIP32 size or offset limit exceeded for entry: ${name}`);
+    }
     const checksum = crc32(content);
 
     const localHeader = Buffer.alloc(30);
@@ -119,19 +155,21 @@ export function createDeterministicZip(entries) {
 
 export function bundleUiModules(sourceRoot, modules) {
   return modules
-    .map((file) => `/* ${file} */\n${fs.readFileSync(path.join(sourceRoot, file), 'utf8')}\n`)
+    .map((file) => `/* ${file} */\n${readLfText(path.join(sourceRoot, file))}\n`)
     .join('');
 }
 
 export function packageBfMiniApp({ appRoot, repoRoot, modules, outputName }) {
   const sourceRoot = path.join(appRoot, 'source');
   const expected = bundleUiModules(sourceRoot, modules);
-  const actual = fs.readFileSync(path.join(sourceRoot, 'ui.js'), 'utf8');
+  const actual = readLfText(path.join(sourceRoot, 'ui.js'));
   if (actual !== expected) {
-    throw new Error('Source bundle is stale. Run node source/build.mjs first.');
+    const buildScript =
+      path.relative(process.cwd(), path.join(sourceRoot, 'build.mjs')) || 'source/build.mjs';
+    throw new Error(`Source bundle is stale. Run "node ${buildScript}" first.`);
   }
 
-  const sourceMeta = JSON.parse(fs.readFileSync(path.join(appRoot, 'meta.json'), 'utf8'));
+  const sourceMeta = JSON.parse(readLfText(path.join(appRoot, 'meta.json')));
   const meta = {};
   for (const field of MARKET_META_FIELDS) {
     if (Object.hasOwn(sourceMeta, field)) {
@@ -143,7 +181,9 @@ export function packageBfMiniApp({ appRoot, repoRoot, modules, outputName }) {
     ['meta.json', Buffer.from(JSON.stringify(meta, null, 2), 'utf8')],
     ...PACKAGE_SOURCE_FILES.map((name) => [
       `source/${name}`,
-      fs.readFileSync(path.join(sourceRoot, name)),
+      name === 'ui.js'
+        ? Buffer.from(expected, 'utf8')
+        : Buffer.from(readLfText(path.join(sourceRoot, name)), 'utf8'),
     ]),
   ];
 
