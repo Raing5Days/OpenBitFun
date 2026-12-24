@@ -8,8 +8,7 @@
 从仓库根目录执行：
 
 ```sh
-node MiniApp/Demo/icon-studio-v2/source/build.mjs
-python3 MiniApp/Demo/icon-studio-v2/source/package.py
+node MiniApp/Demo/icon-studio-v2/source/build.mjs --package
 ```
 
 - 独立版本：打开 `output/miniapps/icon-studio-v2.0.2.html`，无需启动服务。

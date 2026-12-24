@@ -30,6 +30,8 @@ patches/**          text eol=lf
 # their source fragments and generated outputs stable on every checkout so a
 # Windows or hosted runner cannot report newline-only generated drift.
 MiniApp/Demo/git-graph/source/** text eol=lf
+MiniApp/Demo/background-remover/source/** text eol=lf
+MiniApp/Demo/icon-studio-v2/source/** text eol=lf
 src/crates/assembly/core/builtin_skills/miniapp-dev/references/examples/demo-git-graph/source/** text eol=lf
 
 # The Product Operation Registry embeds and compares this generated JSON byte for byte.

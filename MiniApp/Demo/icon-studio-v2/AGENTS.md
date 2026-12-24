@@ -3,8 +3,7 @@
 From the repository root:
 
 ```sh
-node MiniApp/Demo/icon-studio-v2/source/build.mjs
-python3 MiniApp/Demo/icon-studio-v2/source/package.py
+node MiniApp/Demo/icon-studio-v2/source/build.mjs --package
 node --test MiniApp/Demo/icon-studio-v2/tests/*.test.mjs
 ```
 

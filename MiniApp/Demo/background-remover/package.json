@@ -3,6 +3,7 @@
   "private": true,
   "scripts": {
     "build": "node source/build.mjs",
+    "package": "node source/build.mjs --package",
     "test": "node --test tests/*.test.mjs"
   }
 }

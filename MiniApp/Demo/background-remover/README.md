@@ -37,7 +37,7 @@ node MiniApp/Demo/background-remover/source/build.mjs
 也可以在构建后生成安装包：
 
 ```sh
-python3 MiniApp/Demo/background-remover/source/package.py
+node MiniApp/Demo/background-remover/source/build.mjs --package
 ```
 
 然后在「导入小应用」菜单中导入 `output/miniapps/background-remover.bfminiapp`，

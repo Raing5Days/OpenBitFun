@@ -3,8 +3,7 @@
 Run the focused checks from the repository root:
 
 ```sh
-node MiniApp/Demo/background-remover/source/build.mjs
-python3 MiniApp/Demo/background-remover/source/package.py
+node MiniApp/Demo/background-remover/source/build.mjs --package
 node --test MiniApp/Demo/background-remover/tests/*.test.mjs
 ```
 

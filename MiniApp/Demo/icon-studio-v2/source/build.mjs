@@ -1,12 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { bundleUiModules, packageBfMiniApp } from '../../scripts/package-bfminiapp.mjs';
 
 const sourceRoot = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.dirname(sourceRoot);
 const repoRoot = path.resolve(appRoot, '../../..');
 const inputs = ['ui/geometry.js', 'ui/trace.js', 'ui/i18n.js', 'ui/state.js', 'ui/render.js', 'ui/interactions.js', 'ui/io.js', 'ui/boot.js'];
-const bundle = inputs.map(file => `/* ${file} */\n${fs.readFileSync(path.join(sourceRoot, file), 'utf8')}\n`).join('');
+const bundle = bundleUiModules(sourceRoot, inputs);
 fs.writeFileSync(path.join(sourceRoot, 'ui.js'), bundle);
 
 // This is an offline user deliverable, not the host-managed compiled.html.
@@ -23,3 +24,13 @@ const outputDir = path.join(repoRoot, 'output', 'miniapps');
 fs.mkdirSync(outputDir, { recursive: true });
 fs.writeFileSync(path.join(outputDir, 'icon-studio-v2.0.2.html'), standalone);
 console.log('Built MiniApp source/ui.js and standalone output/miniapps/icon-studio-v2.0.2.html');
+
+if (process.argv.includes('--package')) {
+  const pkgPath = packageBfMiniApp({
+    appRoot,
+    repoRoot,
+    modules: inputs,
+    outputName: 'icon-studio-v2.0.2.bfminiapp',
+  });
+  console.log(`Built ${path.basename(pkgPath)}`);
+}
