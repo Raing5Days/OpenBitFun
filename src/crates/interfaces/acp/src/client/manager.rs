@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant};
@@ -40,7 +40,8 @@ use openbitfun_core::util::errors::{OpenBitFunError, OpenBitFunResult};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::process::{Child, Command};
-use tokio::sync::{oneshot, watch, Mutex, OwnedMutexGuard, RwLock};
+use tokio::sync::{oneshot, watch, Mutex, OwnedMutexGuard, RwLock, Semaphore};
+use tokio::task::JoinSet;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use super::builtin_clients::{
@@ -78,6 +79,49 @@ use super::tool::AcpAgentTool;
 use super::transport::{handle_transport_closed, AcpTransport};
 
 const CONFIG_PATH: &str = "acp_clients";
+const LOCAL_REQUIREMENT_PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+const LOCAL_REQUIREMENT_PROBE_CONCURRENCY: usize = 4;
+
+#[derive(Debug, Clone)]
+struct CachedLocalRequirementProbes {
+    probes: Vec<AcpClientRequirementProbe>,
+    fetched_at: Instant,
+}
+
+impl CachedLocalRequirementProbes {
+    fn is_fresh(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.fetched_at) < LOCAL_REQUIREMENT_PROBE_CACHE_TTL
+    }
+}
+
+async fn run_bounded_probes<T, F, Fut>(ids: Vec<String>, limit: usize, probe: F) -> Vec<T>
+where
+    T: Send + 'static,
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = T> + Send + 'static,
+{
+    let semaphore = Arc::new(Semaphore::new(limit.max(1)));
+    let probe = Arc::new(probe);
+    let mut tasks = JoinSet::new();
+    for id in ids {
+        let semaphore = Arc::clone(&semaphore);
+        let probe = Arc::clone(&probe);
+        tasks.spawn(async move {
+            let _permit = semaphore
+                .acquire_owned()
+                .await
+                .expect("probe semaphore is never closed");
+            probe(id).await
+        });
+    }
+    let mut results = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok(item) = joined {
+            results.push(item);
+        }
+    }
+    results
+}
 const CLIENT_STARTUP_TIMEOUT_SECS: u64 = 60;
 const CLIENT_STARTUP_TIMEOUT: Duration = Duration::from_secs(CLIENT_STARTUP_TIMEOUT_SECS);
 // A full history can span multiple idle timeouts while the agent is still sending updates.
@@ -172,7 +216,9 @@ pub struct AcpClientService {
     config_service: Arc<ConfigService>,
     pub(super) session_persistence: AcpSessionPersistence,
     remote_capability_store: RemoteAcpCapabilityStore,
-    local_requirement_probes: RwLock<Option<Vec<AcpClientRequirementProbe>>>,
+    local_requirement_probes: RwLock<Option<CachedLocalRequirementProbes>>,
+    local_requirement_probe_generation: AtomicU64,
+    local_requirement_probe_lock: Mutex<()>,
     clients: DashMap<String, Arc<AcpClientConnection>>,
     pending_permissions: DashMap<String, PendingPermission>,
     // Agent-issued session IDs may collide across active ACP connections.
@@ -350,6 +396,8 @@ impl AcpClientService {
                     .join("ssh_acp_capabilities.json"),
             ),
             local_requirement_probes: RwLock::new(None),
+            local_requirement_probe_generation: AtomicU64::new(0),
+            local_requirement_probe_lock: Mutex::new(()),
             clients: DashMap::new(),
             pending_permissions: DashMap::new(),
             session_permission_modes: DashMap::new(),
@@ -769,6 +817,40 @@ impl AcpClientService {
         Ok(infos)
     }
 
+    async fn invalidate_local_requirement_probes(&self) {
+        self.local_requirement_probe_generation
+            .fetch_add(1, Ordering::AcqRel);
+        *self.local_requirement_probes.write().await = None;
+    }
+
+    async fn fresh_local_requirement_probes(&self) -> Option<Vec<AcpClientRequirementProbe>> {
+        let now = Instant::now();
+        self.local_requirement_probes
+            .read()
+            .await
+            .as_ref()
+            .filter(|entry| entry.is_fresh(now))
+            .map(|entry| entry.probes.clone())
+    }
+
+    async fn store_local_requirement_probes(
+        &self,
+        start_generation: u64,
+        probes: Vec<AcpClientRequirementProbe>,
+    ) {
+        let mut cache = self.local_requirement_probes.write().await;
+        if self
+            .local_requirement_probe_generation
+            .load(Ordering::Acquire)
+            == start_generation
+        {
+            *cache = Some(CachedLocalRequirementProbes {
+                probes,
+                fetched_at: Instant::now(),
+            });
+        }
+    }
+
     pub async fn probe_client_requirements(
         self: &Arc<Self>,
         remote_connection_id: Option<&str>,
@@ -791,7 +873,24 @@ impl AcpClientService {
             };
         }
 
-        let configs = self.load_configs().await?;
+        if !force_refresh {
+            if let Some(cached) = self.fresh_local_requirement_probes().await {
+                return Ok(cached);
+            }
+        }
+
+        // Coalesce concurrent callers so simultaneous visits share one probe pass.
+        let _probe_guard = self.local_requirement_probe_lock.lock().await;
+        if !force_refresh {
+            if let Some(cached) = self.fresh_local_requirement_probes().await {
+                return Ok(cached);
+            }
+        }
+        let start_generation = self
+            .local_requirement_probe_generation
+            .load(Ordering::Acquire);
+
+        let configs = Arc::new(self.load_configs().await?);
         let mut ids = configs.keys().cloned().collect::<Vec<_>>();
         for id in builtin_client_ids() {
             if !ids.iter().any(|candidate| candidate == id) {
@@ -800,53 +899,64 @@ impl AcpClientService {
         }
         ids.sort();
 
-        let mut probes = Vec::with_capacity(ids.len());
-        for id in ids {
-            let spec = acp_requirement_spec(&id, configs.get(&id));
-            let tool = probe_executable(spec.tool_command).await;
-            let adapter = match spec.adapter {
-                Some(adapter) => Some(probe_npm_adapter(adapter.package, adapter.bin).await),
-                None => None,
-            };
-            let runnable = tool.installed
-                && adapter
-                    .as_ref()
-                    .map(|adapter| adapter.installed)
-                    .unwrap_or(true);
-            let mut notes = Vec::new();
-            if !tool.installed {
-                notes.push(format!("{} is not available on PATH", spec.tool_command));
-            }
-            if let Some(adapter) = adapter.as_ref() {
-                if !adapter.installed {
-                    notes.push(format!(
-                        "{} is not installed in npm global or offline cache",
-                        adapter.name
-                    ));
+        let mut probes = run_bounded_probes(ids, LOCAL_REQUIREMENT_PROBE_CONCURRENCY, {
+            let configs = Arc::clone(&configs);
+            move |id| {
+                let configs = Arc::clone(&configs);
+                async move {
+                    let spec = acp_requirement_spec(&id, configs.get(&id));
+                    let tool = probe_executable(spec.tool_command).await;
+                    let adapter = match spec.adapter {
+                        Some(adapter) => {
+                            Some(probe_npm_adapter(adapter.package, adapter.bin).await)
+                        }
+                        None => None,
+                    };
+                    let runnable = tool.installed
+                        && adapter
+                            .as_ref()
+                            .map(|adapter| adapter.installed)
+                            .unwrap_or(true);
+                    let mut notes = Vec::new();
+                    if !tool.installed {
+                        notes.push(format!("{} is not available on PATH", spec.tool_command));
+                    }
+                    if let Some(adapter) = adapter.as_ref() {
+                        if !adapter.installed {
+                            notes.push(format!(
+                                "{} is not installed in npm global or offline cache",
+                                adapter.name
+                            ));
+                        }
+                    }
+
+                    debug!(
+                        "ACP requirement probe: id={} tool_installed={} adapter_installed={} runnable={} notes={:?}",
+                        id,
+                        tool.installed,
+                        adapter.as_ref().map(|adapter| adapter.installed).unwrap_or(true),
+                        runnable,
+                        notes
+                    );
+
+                    AcpClientRequirementProbe {
+                        preset_name: builtin_acp_client_preset(&id)
+                            .map(|preset| preset.name.to_owned()),
+                        cli_installable: spec.install_package.is_some(),
+                        id,
+                        tool,
+                        adapter,
+                        runnable,
+                        notes,
+                    }
                 }
             }
+        })
+        .await;
+        probes.sort_by(|a, b| a.id.cmp(&b.id));
 
-            debug!(
-                "ACP requirement probe: id={} tool_installed={} adapter_installed={} runnable={} notes={:?}",
-                id,
-                tool.installed,
-                adapter.as_ref().map(|adapter| adapter.installed).unwrap_or(true),
-                runnable,
-                notes
-            );
-
-            probes.push(AcpClientRequirementProbe {
-                preset_name: builtin_acp_client_preset(&id).map(|preset| preset.name.to_owned()),
-                cli_installable: spec.install_package.is_some(),
-                id,
-                tool,
-                adapter,
-                runnable,
-                notes,
-            });
-        }
-
-        *self.local_requirement_probes.write().await = Some(probes.clone());
+        self.store_local_requirement_probes(start_generation, probes.clone())
+            .await;
         Ok(probes)
     }
 
@@ -906,8 +1016,14 @@ impl AcpClientService {
         let Ok(clients) = self.list_clients().await else {
             return Vec::new();
         };
-        let cached_probes = self.local_requirement_probes.read().await.clone();
-        if cached_probes.is_none() {
+        let (cached_probes, needs_refresh) = {
+            let guard = self.local_requirement_probes.read().await;
+            match guard.as_ref() {
+                Some(entry) => (Some(entry.probes.clone()), !entry.is_fresh(Instant::now())),
+                None => (None, true),
+            }
+        };
+        if needs_refresh {
             let service = self.clone();
             tokio::spawn(async move {
                 let _ = service.probe_client_requirements(None, false).await;
@@ -1108,7 +1224,7 @@ impl AcpClientService {
 
         let result = predownload_npm_adapter(adapter.package, adapter.bin).await;
         if result.is_ok() {
-            *self.local_requirement_probes.write().await = None;
+            self.invalidate_local_requirement_probes().await;
         }
         result
     }
@@ -1142,7 +1258,7 @@ impl AcpClientService {
         } else {
             let result = install_npm_cli_package(package).await;
             if result.is_ok() {
-                *self.local_requirement_probes.write().await = None;
+                self.invalidate_local_requirement_probes().await;
             }
             result
         }
@@ -1598,7 +1714,7 @@ impl AcpClientService {
             .set_config(CONFIG_PATH, document)
             .await?;
         self.initialize_all().await?;
-        *self.local_requirement_probes.write().await = None;
+        self.invalidate_local_requirement_probes().await;
         self.remote_capability_store.clear().await
     }
 
@@ -1621,7 +1737,7 @@ impl AcpClientService {
             )
             .await?;
         self.initialize_all().await?;
-        *self.local_requirement_probes.write().await = None;
+        self.invalidate_local_requirement_probes().await;
         self.remote_capability_store.clear().await
     }
 
@@ -5335,5 +5451,76 @@ mod tests {
         assert!(!tracker.has_visible_output());
         tracker.apply(AcpClientStreamEvent::AgentText("hello".to_string()));
         assert!(tracker.has_visible_output());
+    }
+
+    #[test]
+    fn cached_local_requirement_probes_expire_after_ttl() {
+        let fresh = CachedLocalRequirementProbes {
+            probes: Vec::new(),
+            fetched_at: Instant::now(),
+        };
+        assert!(fresh.is_fresh(fresh.fetched_at + Duration::from_secs(1)));
+        assert!(!fresh.is_fresh(fresh.fetched_at + LOCAL_REQUIREMENT_PROBE_CACHE_TTL));
+        assert!(!fresh.is_fresh(
+            fresh.fetched_at + LOCAL_REQUIREMENT_PROBE_CACHE_TTL + Duration::from_secs(1)
+        ));
+    }
+
+    #[tokio::test]
+    async fn bounded_probes_cap_concurrency_and_return_all_items() {
+        use std::sync::atomic::AtomicUsize;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let ids = (0..10).map(|i| format!("agent-{i:02}")).collect::<Vec<_>>();
+        let mut results = run_bounded_probes(ids.clone(), 3, {
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            move |id| {
+                let active = Arc::clone(&active);
+                let max_active = Arc::clone(&max_active);
+                async move {
+                    let current = active.fetch_add(1, Ordering::AcqRel) + 1;
+                    max_active.fetch_max(current, Ordering::AcqRel);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    id
+                }
+            }
+        })
+        .await;
+        results.sort();
+        assert_eq!(results, ids);
+        let peak = max_active.load(Ordering::Acquire);
+        assert!(peak >= 2, "expected concurrent execution, peak={peak}");
+        assert!(peak <= 3, "expected concurrency capped at 3, peak={peak}");
+    }
+
+    #[tokio::test]
+    async fn stale_generation_does_not_repopulate_invalidated_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path_manager = Arc::new(PathManager::with_user_root_for_tests(
+            dir.path().to_path_buf(),
+        ));
+        let config_service = Arc::new(ConfigService::new().await.expect("config service"));
+        let service = AcpClientService::new(config_service, path_manager).expect("acp service");
+        let gen0 = service
+            .local_requirement_probe_generation
+            .load(Ordering::Acquire);
+        service.invalidate_local_requirement_probes().await;
+        service
+            .store_local_requirement_probes(gen0, Vec::new())
+            .await;
+        assert!(
+            service.local_requirement_probes.read().await.is_none(),
+            "stale write from before invalidation must be discarded"
+        );
+        let gen1 = service
+            .local_requirement_probe_generation
+            .load(Ordering::Acquire);
+        service
+            .store_local_requirement_probes(gen1, Vec::new())
+            .await;
+        assert!(service.fresh_local_requirement_probes().await.is_some());
     }
 }
