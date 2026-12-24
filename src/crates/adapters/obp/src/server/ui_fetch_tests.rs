@@ -262,3 +262,37 @@ async fn fetches_beyond_the_cap_wait_for_a_slot() {
     assert_eq!((fetched.status, fetched.body.as_slice()), (200, APP));
     server.shutdown();
 }
+
+#[tokio::test]
+async fn write_slots_throttle_file_bodies_without_blocking_mesh_info() {
+    let (server, _dir) =
+        server_with_bundle("ui-desk-write-cap", "ui-browser-write-cap", true).await;
+    let addr = server.mesh_addr().unwrap();
+    // Saturate the dedicated write slots: file bodies wait, while `/obp/mesh/info`
+    // continues answering immediately.
+    let held_writes = Arc::clone(&server.ui_fetch_write_slots)
+        .acquire_many_owned(ui_fetch::MAX_CONCURRENT_WRITES as u32)
+        .await
+        .unwrap();
+    let waiting_fetch = tokio::spawn(async move { fetch(addr, &sha256_hex(APP)).await });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(
+        !waiting_fetch.is_finished(),
+        "file body write should wait for a write permit"
+    );
+    let info = raw_request(addr, b"GET /obp/mesh/info HTTP/1.1\r\nHost: device\r\n\r\n").await;
+    assert_eq!(info.status, 200);
+    assert_eq!(info.header("Cache-Control"), Some("no-store"));
+    assert!(
+        !waiting_fetch.is_finished(),
+        "file body write should remain queued while write slots are held"
+    );
+    drop(held_writes);
+    let fetched = waiting_fetch.await.unwrap();
+    assert_eq!((fetched.status, fetched.body.as_slice()), (200, APP));
+    assert_eq!(
+        fetched.header("Cache-Control"),
+        Some("public, max-age=31536000, immutable")
+    );
+    server.shutdown();
+}

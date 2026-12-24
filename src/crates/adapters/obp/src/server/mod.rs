@@ -341,6 +341,8 @@ pub struct ObpServer {
     ui_bundle: Arc<UiBundleSource>,
     /// Concurrent by-hash fetches of web UI files (`ui_fetch`).
     ui_fetch_slots: Arc<tokio::sync::Semaphore>,
+    /// Concurrent response writers onto the Link stack (`ui_fetch`).
+    ui_fetch_write_slots: Arc<tokio::sync::Semaphore>,
     /// Connections attached as fleet clients now (their hello carried
     /// `fleet` and was answered with a fleet stream): `fleetLoad` on
     /// `/obp/mesh/info`, which entry rankings use to spread clients.
@@ -399,6 +401,9 @@ impl ObpServer {
             mesh: mesh::MeshListenerState::default(),
             ui_bundle,
             ui_fetch_slots: Arc::new(tokio::sync::Semaphore::new(ui_fetch::MAX_CONCURRENT)),
+            ui_fetch_write_slots: Arc::new(tokio::sync::Semaphore::new(
+                ui_fetch::MAX_CONCURRENT_WRITES,
+            )),
             fleet_clients: Arc::new(AtomicUsize::new(0)),
         }))
     }
